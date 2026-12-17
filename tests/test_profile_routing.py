@@ -79,10 +79,13 @@ def app(mocker):
     instance = YoutubeCastV1.__new__(YoutubeCastV1)
     instance.screen_uid = instance.default_screen_name = instance.default_screen_app = 'fixture'
     instance.listener = None
-    instance.player = Mock()
-    instance.player.isPlaying.return_value = False
+    instance.player = None
     instance.volume_monitor = Mock()
     instance._initial_app_state()
+    player = Mock()
+    player.isPlaying.return_value = False
+    mocker.patch('resources.lib.tubecast.youtube.app.CastPlayer', return_value=player)
+    mocker.patch('resources.lib.tubecast.youtube.app.threading.Thread.start')
     mocker.patch.object(instance, '_disable_autoplay')
     mocker.patch('resources.lib.tubecast.youtube.app.get_setting_as_bool', side_effect=lambda key: key == 'phone-profiles')
     mocker.patch.object(instance, 'report_state_change')
