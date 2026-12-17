@@ -28,12 +28,17 @@ def reply(body=b'', status=200):
 
 
 def frame(*commands):
-    body = json.dumps(commands, separators=(',', ':'))
-    return f'{len(body)}\n{body}'
+    body = json.dumps(commands, ensure_ascii=False, separators=(',', ':'))
+    return f'{len(body.encode("utf-16-le")) // 2}\n{body}'
 
 
 def bind(sid='fixture-SID', session='fixture-gsessionid'):
     return reply(frame([0, ['c', sid, '', 8]], [1, ['S', session]]))
+
+
+def wrong_frame_size(delta):
+    length, body = bind().text.split('\n', 1)
+    return reply(f'{int(length) + delta}\n{body}')
 
 
 def dial_request(dial, method, path='/apps/YouTube'):
@@ -154,6 +159,12 @@ def test_manual_pairing_sends_screen_secret(receiver):
     (reply(frame([0, ['c', 'fixture-private-body', '', 8]], [1, ['S', {}]])), 'invalid session'),
     (reply('<html>' + frame([0, ['c', 'fixture-private-body', '', 8]], [1, ['S', 'fake']]) + '</html>'), 'invalid session'),
     (reply(frame([0, ['c', 'fixture-private-body', '', 8]], [1, ['S', 'fake']])[:-1]), 'invalid session'),
+    (wrong_frame_size(10), 'invalid session'),
+    (wrong_frame_size(-1), 'invalid session'),
+    (reply(bind().text + frame([2, ['remoteConnected', PHONE]], [3, ['remoteConnected', None]])), 'invalid session'),
+    (reply(bind().text + frame([2, ['remoteDisconnected', {}]])), 'invalid session'),
+    (reply(bind().text + frame([2, ['loungeStatus', {'devices': 'fixture-private-body'}]])), 'invalid session'),
+    (reply(bind().text + frame([2, ['setPlaylist', None]])), 'invalid session'),
 ])
 def test_invalid_initial_bind_never_starts_listener(receiver, caplog, bad_bind, diagnostic):
     cast, dial, traffic, outcomes = receiver
@@ -162,9 +173,26 @@ def test_invalid_initial_bind_never_starts_listener(receiver, caplog, bad_bind, 
         assert dial_request(dial, 'POST')[0] == 502
     assert traffic[-1][1] == 'bind'
     assert cast.listener is None
+    assert cast.sid is cast.gsessionid is cast.lounge_token is cast.connected_client is cast.player is None
+    assert not cast._profile_senders
+    remote_connected = app.kodibrigde.remote_connected
+    assert isinstance(remote_connected, Mock)
+    remote_connected.assert_not_called()
     assert b'<state>stopped</state>' in dial_request(dial, 'GET')[1]
     assert diagnostic in caplog.text
     assert not any(private in caplog.text for private in ('fixture-private-body', TOKEN, SECRET, 'fixture-pairing-code'))
+
+
+def test_dial_accepts_multiple_exact_frames_with_non_ascii_name(receiver):
+    cast, dial, _, outcomes = receiver
+    phone = {**PHONE, 'name': 'Téléphone 📱'}
+    outcomes['bind'] = [reply(bind().text + frame([2, ['remoteConnected', phone]])), reply()]
+    assert dial_request(dial, 'POST')[0] == 201
+    assert cast.listener is not None
+    assert b'<state>running</state>' in dial_request(dial, 'GET')[1]
+    remote_connected = app.kodibrigde.remote_connected
+    assert isinstance(remote_connected, Mock)
+    remote_connected.assert_called_once_with(phone['name'])
 
 
 @pytest.mark.parametrize('endpoint,bad_response', [
@@ -266,3 +294,49 @@ def test_receive_400_rebinds_before_listening_again(receiver, monkeypatch, caplo
     assert not cast._profile_senders
     assert 'HTTP 400' in caplog.text and 'unknown' not in caplog.text
     assert SECRET not in caplog.text and 'fresh-token' not in caplog.text
+
+
+@pytest.mark.parametrize('ambiguous', [False, True])
+def test_rebind_lounge_status_routes_next_play_only_to_unambiguous_fresh_profile(receiver, monkeypatch, ambiguous):
+    cast, dial, traffic, outcomes = receiver
+    assert dial_request(dial, 'POST')[0] == 201
+    listener = cast.listener
+    old_playlist = {'listId': 'one', 'videoIds': 'video-one', 'currentIndex': '0'}
+    new_playlist = {'listId': 'two', 'videoIds': 'video-two', 'currentIndex': '0'}
+    outcomes['bind'] = [reply(frame([4, ['remoteConnected', PHONE]], [5, ['setPlaylist', old_playlist]])), reply()]
+    listener._listen()
+
+    phone = {'type': 'REMOTE_CONTROL', 'id': 'fresh-phone', 'name': 'Fresh Phone'}
+    devices = [{'type': 'LOUNGE_SCREEN', 'id': 'receiver', 'name': 'Screen'}, phone]
+    if ambiguous:
+        devices.append({**phone, 'id': 'second-phone'})
+    rebound = bind('fresh-SID', 'fresh-session').text + frame([2, ['loungeStatus', {'devices': json.dumps(devices)}]])
+    outcomes['get_lounge_token_batch'] = [reply('{"screens":[{"loungeToken":"fresh-token"}]}')]
+    outcomes['bind'] = [reply(status=400), reply(rebound), reply(frame([4, ['setPlaylist', new_playlist]]))]
+    original = cast.session.request
+
+    def request(method, url, **kwargs):
+        if kwargs.get('data', {}).get('req0__sc') == 'onAutoplayModeChanged':
+            outcomes['bind'].insert(0, reply())
+        response = original(method, url, **kwargs)
+        if method == 'GET' and kwargs.get('params', {}).get('SID') == 'fresh-SID':
+            # Stop after the next receive's commands, not before processing its body.
+            monkeypatch.setattr(app.monitor, 'abortRequested', lambda: True)
+        return response
+
+    monkeypatch.setattr(cast.session, 'request', request)
+    monkeypatch.setattr(app.monitor, 'waitForAbort', lambda _: not outcomes['bind'])
+    listener.run()
+
+    assert cast.listener is listener
+    assert b'<state>running</state>' in dial_request(dial, 'GET')[1]
+    assert any(query.get('SID') == ['fresh-SID'] for method, _, query, _ in traffic if method == 'GET')
+    assert cast.state.video_id == 'video-two'
+    urls = [parse_qs(urlsplit(call.args[0]).query) for call in cast.player.play_from_youtube.call_args_list]
+    expected = [('video-one', PHONE['id'])]
+    if not ambiguous:
+        expected.append(('video-two', phone['id']))
+    assert [(q['video_id'][0], q['cast_device'][0]) for q in urls] == [
+        (video, sha256(sender.encode()).hexdigest()) for video, sender in expected
+    ]
+    assert set(cast._profile_senders) == ({'fresh-phone', 'second-phone'} if ambiguous else {'fresh-phone'})

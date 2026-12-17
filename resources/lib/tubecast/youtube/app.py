@@ -230,9 +230,8 @@ class YoutubeCastV1(object):
                     self._register_pairing_code(pairing_code)
                 else:
                     pairing_code = self._get_pairing_code()
-                self.has_client = ssdp
-                for command in commands:
-                    self.handle_cmd(command)
+                self._apply_bind_commands(commands)
+                self.has_client = self.has_client or ssdp
             except LoungeError:
                 self._initial_app_state()
                 raise
@@ -306,7 +305,7 @@ class YoutubeCastV1(object):
         reply = self._lounge_request("initial bind", "POST", "bc/bind",
                                      params=self._bind_params(initial=True), data={"count": "0"})
         try:
-            commands = list(self._initial_commands(reply.text))
+            commands = list(self._initial_commands(reply.content.decode("utf-8")))
         except ValueError:
             raise LoungeError("Lounge initial bind: invalid session") from None
         sid = gsessionid = None
@@ -322,14 +321,17 @@ class YoutubeCastV1(object):
 
     @staticmethod
     def _initial_commands(body):
-        decoder = json.JSONDecoder()
-        body = body.strip()
+        # BrowserChannel measures frames in JavaScript UTF-16 code units.
+        body = body.encode("utf-16-le")
         while body:
-            # BrowserChannel prefixes each JSON batch with its length and a newline.
-            prefix, sep, payload = body.partition("\n")
-            if sep and prefix.isdecimal():
-                body = payload.lstrip()
-            batch, end = decoder.raw_decode(body)
+            prefix, sep, payload = body.partition(b"\n\x00")
+            length = prefix.decode("utf-16-le") if sep else ""
+            if not re.fullmatch(r"[0-9]+", length):
+                raise ValueError
+            size = 2 * int(length)
+            if size > len(payload):
+                raise ValueError
+            batch = json.loads(payload[:size].decode("utf-16-le"))
             if not isinstance(batch, list):
                 raise ValueError
             for entry in batch:
@@ -338,8 +340,48 @@ class YoutubeCastV1(object):
                     raise ValueError
                 code, (name, *values) = entry
                 data = tuple(values) if len(values) > 1 else values[0] if values else None
+                if name == "loungeStatus":
+                    data = YoutubeCastV1._lounge_status_senders(data)
+                elif name in ("remoteConnected", "remoteDisconnected"):
+                    if (not isinstance(data, dict) or not isinstance(data.get("name"), str)
+                            or (name == "remoteConnected" and not isinstance(data.get("id", ""), str))):
+                        raise ValueError
+                elif name in ("setPlaylist", "updatePlaylist", "seekTo", "setVolume") and not isinstance(data, dict):
+                    raise ValueError
                 yield Command(code, name, data)
-            body = body[end:].lstrip()
+            body = payload[size:]
+
+    @staticmethod
+    def _lounge_status_senders(data):
+        if not isinstance(data, dict) or not isinstance(data.get("devices"), str):
+            raise ValueError
+        devices = json.loads(data["devices"])
+        if not isinstance(devices, list) or not all(isinstance(device, dict) for device in devices):
+            raise ValueError
+        senders = {}
+        for device in devices:
+            if device.get("type") != "REMOTE_CONTROL":
+                continue
+            sender_id = device.get("id")
+            if not isinstance(sender_id, str) or not sender_id.strip() or not isinstance(device.get("name"), str):
+                raise ValueError
+            senders[sender_id] = device
+        return senders
+
+    def _apply_bind_commands(self, commands):
+        try:
+            for code, name, data in commands:
+                if name == "loungeStatus" and code > self.code:
+                    self._profile_senders = data
+                    if len(data) == 1:
+                        name, data = "remoteConnected", next(iter(data.values()))
+                    else:
+                        self.connected_client = None
+                self.handle_cmd(Command(code, name, data))
+                if self.sid is None:
+                    raise LoungeError("Lounge initial bind: invalid session")
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+            raise LoungeError("Lounge initial bind: invalid session") from None
 
     def _register_pairing_code(self, pairing_code):  # type: (str) -> None
         self._lounge_request(
@@ -378,12 +420,11 @@ class YoutubeCastV1(object):
         self._reset_lounge_session()
         try:
             self._get_lounge_token_batch()
-            commands = self._bind()
+            self._apply_bind_commands(self._bind())
         except LoungeError as error:
+            self._reset_lounge_session()
             logger.warning("Lounge reconnect failed: %s", error)
             return False
-        for command in commands:
-            self.handle_cmd(command)
         logger.info("Lounge session rebound")
         return True
 
