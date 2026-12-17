@@ -35,11 +35,8 @@ class YoutubeTemplates:
                 "app": default_screen_app,
                 "theme": "cl",
                 "capabilities": "",
-                "mdx-version": "2",
-                "loungeIdToken": "",
+                "cst": "m",
+                "mdxVersion": "2",
                 "VER": "8",
                 "v": "2",
-                "RID": "1337",
-                "AID": "42",
-                "zx": "xxxxxxxxxxxx",
                 "t": "1"}
